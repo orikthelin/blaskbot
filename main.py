@@ -68,6 +68,7 @@ ASTRYX_ROSTER = []
 # (minimum score, role name), highest first. The tier roles are shared by
 # both guilds.
 TIERS = [
+    (4_500_000_000, "Void"),
     (4_000_000_000, "Solar"),
     (3_500_000_000, "Nebula"),
     (3_000_000_000, "Eclipse"),
@@ -718,6 +719,100 @@ async def unlink_player(message, g):
         f"`{g.prefix}link <discord id> IGN` adds them back.")
 
 
+# ---------- manual role commands (owner only) ----------
+
+def split_role_args(content):
+    """'!role @blask stellar' -> ('Stellar', '@blask'). The role is the
+    last word that is a tier role name."""
+    words = content.strip().split()[1:]
+    for i in range(len(words) - 1, -1, -1):
+        match = next((n for n in NAMES if n.lower() == words[i].lower()),
+                     None)
+        if match:
+            return match, " ".join(words[:i] + words[i + 1:])
+    return None, " ".join(words)
+
+
+async def resolve_member(message, text):
+    """Find the server member from an @mention, Discord ID or IGN.
+    Returns (member, error)."""
+    if message.mentions:
+        uid = message.mentions[0].id
+    elif re.fullmatch(r"\d{15,20}", text):
+        uid = int(text)
+    else:
+        g, data, uid_s, p, err = lookup_any(message, text)
+        if err:
+            return None, err
+        uid = int(uid_s)
+    member = await get_member(message.guild, uid, {})
+    if member is None:
+        return None, "That user isn't in this server."
+    return member, None
+
+
+async def set_role(message):
+    role_name, text = split_role_args(message.content)
+    if role_name is None or (not text and not message.mentions):
+        await message.reply(
+            "Usage: `!role @player rolename`, e.g. `!role @blask stellar`\n"
+            "Roles: " + ", ".join(NAMES))
+        return
+    member, err = await resolve_member(message, text)
+    if err:
+        await message.reply(err)
+        return
+    role = discord.utils.get(message.guild.roles, name=role_name)
+    if role is None:
+        await message.reply(f"The role '{role_name}' doesn't exist here.")
+        return
+    try:
+        # A player has one tier role: replace any other tier role
+        old = [r for r in member.roles
+               if r.name in NAMES and r.name != role_name]
+        if old:
+            await member.remove_roles(*old)
+        if role not in member.roles:
+            await member.add_roles(role)
+    except discord.Forbidden:
+        await message.reply("I don't have permission to change that role.")
+        return
+    await message.reply(
+        f"{esc(member.display_name)}'s role is now {role_name}. Their saved "
+        "scores are unchanged. If their score qualifies for a higher role, "
+        "a later list can still raise it.")
+
+
+async def remove_role(message):
+    role_name, text = split_role_args(message.content)
+    if role_name is None or (not text and not message.mentions):
+        await message.reply(
+            "Usage: `!removerole @player rolename`, e.g. "
+            "`!removerole @blask stellar`\nRoles: " + ", ".join(NAMES))
+        return
+    member, err = await resolve_member(message, text)
+    if err:
+        await message.reply(err)
+        return
+    name = esc(member.display_name)
+    role = discord.utils.get(member.roles, name=role_name)
+    if role is None:
+        await message.reply(f"{name} doesn't have the {role_name} role.")
+        return
+    try:
+        await member.remove_roles(role)
+    except discord.Forbidden:
+        await message.reply("I don't have permission to change that role.")
+        return
+    reply = f"Removed {role_name} from {name}. Their scores are unchanged."
+    best = best_overall(str(member.id))
+    if best is not None and (NAMES.index(tier_for(best))
+                             <= NAMES.index(role_name)):
+        reply += (" Their score still qualifies for it, so the next list "
+                  "may give it back.")
+    await message.reply(reply)
+
+
 def commands_text(is_owner):
     lines = [
         "**Commands**",
@@ -747,6 +842,10 @@ def commands_text(is_owner):
             "`!link <discord id> IGN` — add a new member, or change an IGN",
             "`!unlink <player>` — remove a member who left",
             "`!resetscores confirm` — delete all saved scores",
+            "`!role @player rolename` — set a player's tier role by hand, "
+            "e.g. `!role @blask stellar`",
+            "`!removerole @player rolename` — remove a tier role (scores "
+            "are kept)",
         ]
     return "\n".join(lines)
 
@@ -798,6 +897,16 @@ async def on_message(message):
         return
     if word == "!commands":
         await message.reply(commands_text(is_owner))
+        return
+
+    # Manual role commands
+    if word in ("!role", "!removerole"):
+        if not is_owner:
+            await message.reply("Only the bot owner can use that command.")
+        elif word == "!role":
+            await set_role(message)
+        else:
+            await remove_role(message)
         return
 
     # Per-guild commands
