@@ -1,10 +1,13 @@
 import difflib
+import io
 import json
 import os
 import re
 import unicodedata
 
+import aiohttp
 import discord
+from PIL import Image
 
 TOKEN = os.environ["DISCORD_TOKEN"]
 
@@ -19,6 +22,10 @@ TOO_LOW = {434338272836190208}
 # than JUMP_DOWN times, the player's score in the previous season
 JUMP_UP = 2.0
 JUMP_DOWN = 0.5
+
+# Server stickers must be 320x320 and under 512 KB
+STICKER_SIZE = 320
+STICKER_MAX_BYTES = 500_000
 
 # Cosmos members: (IGN, Discord ID). New members: use !link <id> IGN
 COSMOS_ROSTER = [
@@ -813,6 +820,143 @@ async def remove_role(message):
     await message.reply(reply)
 
 
+# ---------- stickers ----------
+
+def make_sticker_png(data):
+    """Any image -> 320x320 PNG under the size limit (None if it can't be
+    made small enough). Animated images use their first frame."""
+    img = Image.open(io.BytesIO(data))
+    img.seek(0)
+    img = img.convert("RGBA")
+    scale = min(STICKER_SIZE / img.width, STICKER_SIZE / img.height)
+    size = (max(1, round(img.width * scale)),
+            max(1, round(img.height * scale)))
+    img = img.resize(size, Image.LANCZOS)
+    canvas = Image.new("RGBA", (STICKER_SIZE, STICKER_SIZE), (0, 0, 0, 0))
+    canvas.paste(img, ((STICKER_SIZE - size[0]) // 2,
+                       (STICKER_SIZE - size[1]) // 2), img)
+    for colors in (None, 128, 64):  # fewer colours if the file is too big
+        pic = canvas
+        if colors:
+            pic = canvas.quantize(colors=colors, method=Image.FASTOCTREE)
+        out = io.BytesIO()
+        pic.save(out, "PNG", optimize=True)
+        if out.tell() <= STICKER_MAX_BYTES:
+            return out.getvalue()
+    return None
+
+
+async def download(url):
+    try:
+        timeout = aiohttp.ClientTimeout(total=20)
+        async with aiohttp.ClientSession() as s:
+            async with s.get(url, timeout=timeout) as r:
+                if r.status == 200:
+                    data = await r.read()
+                    if len(data) <= 10_000_000:
+                        return data
+    except Exception as e:
+        print("Download error:", e)
+    return None
+
+
+async def find_image(message):
+    """Image from the message being replied to (preferred) or from the
+    command message itself. Returns (bytes, filename) or (None, None)."""
+    sources = [message]
+    ref = message.reference
+    if ref and ref.message_id:
+        replied = ref.resolved if isinstance(ref.resolved,
+                                             discord.Message) else None
+        if replied is None:
+            try:
+                replied = await message.channel.fetch_message(ref.message_id)
+            except discord.HTTPException:
+                replied = None
+        if replied is not None:
+            sources.insert(0, replied)
+    for m in sources:
+        for a in m.attachments:
+            if (a.content_type or "").startswith("image/"):
+                return await a.read(), a.filename
+        for e in m.embeds:
+            url = None
+            if e.image and e.image.url:
+                url = e.image.url
+            elif e.thumbnail and e.thumbnail.url:
+                url = e.thumbnail.url
+            if url:
+                data = await download(url)
+                if data:
+                    return data, url.split("/")[-1].split("?")[0]
+    return None, None
+
+
+async def make_sticker(message):
+    guild = message.guild
+    perms = message.author.guild_permissions
+    allowed = (message.author.id in OWNER_IDS
+               or getattr(perms, "manage_expressions", False)
+               or getattr(perms, "manage_emojis_and_stickers", False))
+    if not allowed:
+        await message.reply(
+            "You need the Manage Expressions permission to make stickers.")
+        return
+    if len(guild.stickers) >= guild.sticker_limit:
+        await message.reply(
+            "This server has no free sticker slots "
+            f"({len(guild.stickers)}/{guild.sticker_limit}).")
+        return
+
+    words = message.content.split()[1:]
+    async with message.channel.typing():
+        data, filename = await find_image(message)
+        if data is None:
+            await message.reply(
+                "Reply to a message with an image, then use "
+                "`!sticker [name] [emoji name]`.")
+            return
+        try:
+            png = make_sticker_png(data)
+        except Exception as e:
+            print("Sticker image error:", e)
+            await message.reply("I couldn't read that image.")
+            return
+        if png is None:
+            await message.reply("That image is too detailed to fit the "
+                                "sticker size limit.")
+            return
+
+        name = words[0] if words else (filename or "").rsplit(".", 1)[0]
+        name = re.sub(r"[^\w-]", "", name)[:30]
+        if len(name) < 2:
+            name = "sticker"
+        emoji = re.sub(r"[^a-z0-9_]", "", words[1].lower()) if len(words) > 1 else ""
+        if len(emoji) < 2:
+            emoji = "slight_smile"
+        description = f"Added by {message.author.display_name}"[:100]
+
+        try:
+            sticker = await guild.create_sticker(
+                name=name, description=description, emoji=emoji,
+                file=discord.File(io.BytesIO(png), filename="sticker.png"),
+                reason=f"Created by {message.author}")
+        except discord.Forbidden:
+            await message.reply(
+                "I don't have permission to create stickers. Give my role "
+                "the Manage Expressions permission.")
+            return
+        except discord.HTTPException as e:
+            await message.reply(f"Discord refused the sticker: {e.text}")
+            return
+
+    try:
+        await message.reply(f"Created the sticker **{esc(sticker.name)}**.",
+                            stickers=[sticker])
+    except discord.HTTPException:
+        await message.reply(f"Created the sticker **{esc(sticker.name)}**.")
+
+
 def commands_text(is_owner):
     lines = [
         "**Commands**",
@@ -826,6 +970,8 @@ def commands_text(is_owner):
         "(default: current), e.g. `!score Blask s98`",
         "`!average <player>` — average of a player's last 5 seasons",
         "`!compare <player>` — a player's last 5 season scores",
+        "`!sticker [name] [emoji name]` — reply to an image to make it a "
+        "server sticker (needs the Manage Expressions permission)",
         "`!commands` — show this list",
         "<player> can be an IGN or an @mention (Cosmos is searched first, "
         "then Astryx).",
@@ -897,6 +1043,9 @@ async def on_message(message):
         return
     if word == "!commands":
         await message.reply(commands_text(is_owner))
+        return
+    if word == "!sticker":
+        await make_sticker(message)
         return
 
     # Manual role commands
